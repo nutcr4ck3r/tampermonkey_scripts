@@ -1,0 +1,113 @@
+// ==UserScript==
+// @name         Inline Code Replacer
+// @namespace    http://tampermonkey.net/
+// @version      2025-05-20
+// @description  Replaces inline code elements with backtick-wrapped spans to prevent broken word order in Chrome Translate
+// @author       You
+// @match        https://*/*
+// @icon         https://www.google.com/s2/favicons?sz=64&domain=medium.com
+// @grant        none
+// @run-at       document-idle
+// ==/UserScript==
+
+(function() {
+    'use strict';
+
+    // Ancestor elements to exclude (code blocks and editable fields)
+    const EXCLUDE_SELECTOR = 'pre, [contenteditable="true"], [contenteditable=""], textarea, script, style';
+
+    // Find the nearest block-level parent element
+    function getBlockLevelParent(targetElement) {
+        // Use parentElement to avoid errors when reaching the Document node
+        let currentElement = targetElement.parentElement;
+        while (currentElement) {
+            const style = window.getComputedStyle(currentElement);
+            if (style && style.display !== 'inline') {
+                return currentElement;
+            }
+            currentElement = currentElement.parentElement;
+        }
+        return null;
+    }
+
+    // Replace a single <code> element
+    function replaceCodeElement(codeElement) {
+        // Skip if detached from the DOM or inside an excluded container
+        if (!codeElement.isConnected || codeElement.closest(EXCLUDE_SELECTOR)) {
+            return;
+        }
+
+        // Skip if the <code> element itself is rendered as a block-level container
+        const codeStyle = window.getComputedStyle(codeElement);
+        if (codeStyle && (codeStyle.display === 'block' || codeStyle.display === 'flex' || codeStyle.display === 'grid')) {
+            return;
+        }
+
+        // Use textContent so hidden elements are still read reliably, and trim surrounding whitespace/newlines
+        const codeText = (codeElement.textContent || '').trim();
+        const isSingleLine = codeText !== '' && !codeText.includes('\n');
+        if (!isSingleLine) {
+            return;
+        }
+
+        const parentElement = getBlockLevelParent(codeElement);
+        if (!parentElement) {
+            return;
+        }
+
+        const parentText = (parentElement.textContent || '').trim();
+        const isNotAlone = parentText !== codeText;
+        if (!isNotAlone) {
+            return;
+        }
+
+        const newSpan = document.createElement('span');
+
+        // Move all child nodes (including nested HTML elements) into the new span
+        newSpan.append(...codeElement.childNodes);
+
+        // Copy attributes (such as class names needed for styling/highlighting)
+        for (const attr of codeElement.attributes) {
+            newSpan.setAttribute(attr.name, attr.value);
+        }
+
+        // Wrap with backticks as text nodes without breaking internal HTML structure
+        newSpan.prepend('`');
+        newSpan.append('`');
+
+        // Replace the original <code> element
+        codeElement.replaceWith(newSpan);
+    }
+
+    // Process all <code> elements under the given root node
+    function processNode(rootNode) {
+        if (rootNode.nodeType !== Node.ELEMENT_NODE && rootNode.nodeType !== Node.DOCUMENT_NODE) {
+            return;
+        }
+        if (rootNode.nodeType === Node.ELEMENT_NODE && rootNode.matches('code')) {
+            replaceCodeElement(rootNode);
+            return;
+        }
+        rootNode.querySelectorAll('code').forEach(replaceCodeElement);
+    }
+
+    // 1. Process elements present on initial load
+    processNode(document);
+
+    // 2. Observe dynamically added DOM nodes (SPA navigation / lazy loading);
+    // observe documentElement so monitoring survives full <body> swaps (e.g., GitHub Turbo)
+    const observer = new MutationObserver((mutations) => {
+        for (const mutation of mutations) {
+            for (const addedNode of mutation.addedNodes) {
+                if (addedNode.nodeType === Node.ELEMENT_NODE) {
+                    processNode(addedNode);
+                }
+            }
+        }
+    });
+
+    observer.observe(document.documentElement, {
+        childList: true,
+        subtree: true
+    });
+})();
