@@ -1,0 +1,1325 @@
+// ==UserScript==
+// @name         Regex Text Highlighter
+// @namespace    https://tampermonkey.net/
+// @version      1.0.0
+// @description  Highlight text matching regular expressions on web pages with customizable text and background colors.
+// @author       User
+// @match        *://*/*
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @grant        GM_registerMenuCommand
+// @grant        GM_addValueChangeListener
+// @run-at       document-idle
+// ==/UserScript==
+
+(function () {
+  'use strict';
+
+  const STORAGE_KEY = 'tm_regex_highlighter_config_v1';
+  const HIGHLIGHT_ATTR = 'data-tm-regex-hl';
+  const UI_HOST_ID = 'tm-regex-highlighter-ui-host';
+
+  const DEFAULT_BG_COLOR = '#ffff00';   // Yellow highlight background
+  const DEFAULT_TEXT_COLOR = '#ff0000'; // Red text
+
+  const EXCLUDED_TAGS = new Set([
+    'SCRIPT',
+    'STYLE',
+    'NOSCRIPT',
+    'TEXTAREA',
+    'INPUT',
+    'SELECT',
+    'OPTION',
+    'SVG',
+    'MATH',
+    'CANVAS',
+    'IFRAME',
+    'OBJECT',
+    'EMBED',
+    'TEMPLATE',
+  ]);
+
+  const COLOR_PRESETS = [
+    { label: 'Yellow / Red (Default)', bg: '#ffff00', text: '#ff0000' },
+    { label: 'Soft Yellow / Black', bg: '#fff3a8', text: '#111111' },
+    { label: 'Light Blue / Navy', bg: '#cceeff', text: '#003366' },
+    { label: 'Light Green / Dark Green', bg: '#d4f8d4', text: '#0b5d1e' },
+    { label: 'Light Pink / Dark Red', bg: '#ffd6e0', text: '#9e0028' },
+  ];
+
+  const isTopWindow = window.top === window.self;
+
+  function createDefaultRule(pattern = 'TODO|FIXME') {
+    return {
+      id: `rule-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      enabled: true,
+      pattern,
+      flags: 'gi',
+      bgColor: DEFAULT_BG_COLOR,
+      textColor: DEFAULT_TEXT_COLOR,
+      hostPattern: '.*',
+    };
+  }
+
+  function getDefaultConfig() {
+    return {
+      showFloatingButton: true,
+      rules: [createDefaultRule('TODO|FIXME')],
+    };
+  }
+
+  function sanitizeHexColor(val, fallback) {
+    if (typeof val === 'string' && /^#[0-9a-fA-F]{6}$/.test(val.trim())) {
+      return val.trim().toLowerCase();
+    }
+    return fallback;
+  }
+
+  function sanitizeFlags(flags) {
+    if (typeof flags !== 'string') return 'gi';
+    const valid = ['g', 'i', 'm', 's', 'u', 'v', 'y'];
+    const seen = new Set();
+    let result = '';
+    for (const ch of flags) {
+      if (valid.includes(ch) && !seen.has(ch)) {
+        seen.add(ch);
+        result += ch;
+      }
+    }
+    return result;
+  }
+
+  function normalizeConfig(raw) {
+    const fallback = getDefaultConfig();
+    if (!raw || typeof raw !== 'object') return fallback;
+
+    const showFloatingButton =
+      typeof raw.showFloatingButton === 'boolean'
+        ? raw.showFloatingButton
+        : true;
+
+    const rules = Array.isArray(raw.rules)
+      ? raw.rules
+          .filter((r) => r && typeof r === 'object')
+          .map((r, idx) => ({
+            id: typeof r.id === 'string' && r.id ? r.id : `rule-${idx}-${Date.now()}`,
+            enabled: typeof r.enabled === 'boolean' ? r.enabled : true,
+            pattern: typeof r.pattern === 'string' ? r.pattern : '',
+            flags: sanitizeFlags(r.flags),
+            bgColor: sanitizeHexColor(r.bgColor, DEFAULT_BG_COLOR),
+            textColor: sanitizeHexColor(r.textColor, DEFAULT_TEXT_COLOR),
+            hostPattern:
+              typeof r.hostPattern === 'string' && r.hostPattern.trim()
+                ? r.hostPattern.trim()
+                : '.*',
+          }))
+      : fallback.rules;
+
+    return { showFloatingButton, rules };
+  }
+
+  function loadConfig() {
+    try {
+      const stored = GM_getValue(STORAGE_KEY, null);
+      if (!stored) return getDefaultConfig();
+      const parsed = typeof stored === 'string' ? JSON.parse(stored) : stored;
+      return normalizeConfig(parsed);
+    } catch {
+      return getDefaultConfig();
+    }
+  }
+
+  function saveConfig(newConfig) {
+    const normalized = normalizeConfig(newConfig);
+    GM_setValue(STORAGE_KEY, JSON.stringify(normalized));
+    return normalized;
+  }
+
+  function validateRegex(pattern, flags = '') {
+    if (!pattern) {
+      return { ok: false, error: 'Pattern is empty' };
+    }
+    if (!/^[gimsuvy]*$/.test(flags)) {
+      return { ok: false, error: 'Invalid flags (allowed: g, i, m, s, u, v, y)' };
+    }
+    if (new Set(flags).size !== flags.length) {
+      return { ok: false, error: 'Duplicate flags are not allowed' };
+    }
+    try {
+      new RegExp(pattern, flags);
+      return { ok: true, error: '' };
+    } catch (e) {
+      return { ok: false, error: e.message || 'Invalid regular expression syntax' };
+    }
+  }
+
+  function validateHostPattern(hostPattern) {
+    if (!hostPattern || !hostPattern.trim()) {
+      return { ok: true, error: '' };
+    }
+    try {
+      new RegExp(hostPattern, 'i');
+      return { ok: true, error: '' };
+    } catch (e) {
+      return { ok: false, error: e.message || 'Invalid host regex syntax' };
+    }
+  }
+
+  // ===== Highlighting =====
+
+  let currentConfig = loadConfig();
+  let isApplying = false;
+  let totalHighlightCount = 0;
+
+  function compileActiveRules(config) {
+    const hostname = window.location.hostname || '';
+    const compiled = [];
+
+    for (const rule of config.rules) {
+      if (!rule.enabled || !rule.pattern) continue;
+
+      try {
+        const hostRegex = new RegExp(rule.hostPattern || '.*', 'i');
+        if (!hostRegex.test(hostname)) continue;
+      } catch {
+        continue;
+      }
+
+      try {
+        const flagsWithGlobal = rule.flags.includes('g')
+          ? rule.flags
+          : `${rule.flags}g`;
+        const regex = new RegExp(rule.pattern, flagsWithGlobal);
+        compiled.push({ rule, regex });
+      } catch {
+        // Skip invalid regex
+      }
+    }
+
+    return compiled;
+  }
+
+  function shouldSkipNode(node) {
+    let el = node.parentElement;
+    while (el) {
+      if (el.id === UI_HOST_ID) return true;
+      if (el.hasAttribute(HIGHLIGHT_ATTR)) return true;
+      if (EXCLUDED_TAGS.has(el.tagName)) return true;
+      if (el.isContentEditable) return true;
+      el = el.parentElement;
+    }
+    return false;
+  }
+
+  function clearHighlights() {
+    isApplying = true;
+    try {
+      const marks = document.querySelectorAll(`mark[${HIGHLIGHT_ATTR}="1"]`);
+      const parents = new Set();
+
+      for (const mark of marks) {
+        const parent = mark.parentNode;
+        if (!parent) continue;
+        parents.add(parent);
+        const textNode = document.createTextNode(mark.textContent || '');
+        parent.replaceChild(textNode, mark);
+      }
+
+      for (const parent of parents) {
+        if (parent.isConnected) {
+          parent.normalize();
+        }
+      }
+      totalHighlightCount = 0;
+    } finally {
+      isApplying = false;
+    }
+  }
+
+  function highlightTextNode(textNode, compiledRules) {
+    const text = textNode.nodeValue;
+    if (!text || !text.trim()) return 0;
+
+    const matches = [];
+
+    for (let rIdx = 0; rIdx < compiledRules.length; rIdx++) {
+      const { rule, regex } = compiledRules[rIdx];
+      regex.lastIndex = 0;
+      let m;
+      while ((m = regex.exec(text)) !== null) {
+        if (m[0].length === 0) {
+          regex.lastIndex++;
+          if (regex.lastIndex > text.length) break;
+          continue;
+        }
+        matches.push({
+          start: m.index,
+          end: m.index + m[0].length,
+          priority: rIdx,
+          rule,
+        });
+      }
+    }
+
+    if (matches.length === 0) return 0;
+
+    matches.sort((a, b) => a.start - b.start || a.priority - b.priority);
+
+    const nonOverlapping = [];
+    let cursor = 0;
+    for (const item of matches) {
+      if (item.start >= cursor) {
+        nonOverlapping.push(item);
+        cursor = item.end;
+      }
+    }
+
+    if (nonOverlapping.length === 0) return 0;
+
+    const fragment = document.createDocumentFragment();
+    let lastPos = 0;
+
+    for (const item of nonOverlapping) {
+      if (item.start > lastPos) {
+        fragment.appendChild(document.createTextNode(text.slice(lastPos, item.start)));
+      }
+      const mark = document.createElement('mark');
+      mark.setAttribute(HIGHLIGHT_ATTR, '1');
+      mark.style.backgroundColor = item.rule.bgColor;
+      mark.style.color = item.rule.textColor;
+      mark.style.padding = '0 2px';
+      mark.style.borderRadius = '2px';
+      mark.style.fontWeight = 'inherit';
+      mark.style.fontStyle = 'inherit';
+      mark.textContent = text.slice(item.start, item.end);
+      fragment.appendChild(mark);
+      lastPos = item.end;
+    }
+
+    if (lastPos < text.length) {
+      fragment.appendChild(document.createTextNode(text.slice(lastPos)));
+    }
+
+    textNode.replaceWith(fragment);
+    return nonOverlapping.length;
+  }
+
+  function applyHighlightsToRoot(root, compiledRules) {
+    if (!root || compiledRules.length === 0) return 0;
+
+    let addedCount = 0;
+    isApplying = true;
+    try {
+      const textNodes = [];
+
+      if (root.nodeType === Node.TEXT_NODE) {
+        if (!shouldSkipNode(root)) textNodes.push(root);
+      } else {
+        const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+          acceptNode(node) {
+            if (!node.nodeValue || !node.nodeValue.trim()) {
+              return NodeFilter.FILTER_SKIP;
+            }
+            return shouldSkipNode(node)
+              ? NodeFilter.FILTER_REJECT
+              : NodeFilter.FILTER_ACCEPT;
+          },
+        });
+
+        let current;
+        while ((current = walker.nextNode()) !== null) {
+          textNodes.push(current);
+        }
+      }
+
+      for (const tn of textNodes) {
+        if (tn.isConnected) {
+          addedCount += highlightTextNode(tn, compiledRules);
+        }
+      }
+    } finally {
+      isApplying = false;
+    }
+
+    return addedCount;
+  }
+
+  function reapplyAllHighlights() {
+    clearHighlights();
+    const compiled = compileActiveRules(currentConfig);
+    if (document.body) {
+      totalHighlightCount = applyHighlightsToRoot(document.body, compiled);
+    }
+    updateFloatingBadge();
+  }
+
+  // ===== Dynamic DOM Observation =====
+
+  const pendingRoots = new Set();
+  let observerTimer = null;
+
+  function scheduleIncrementalHighlight(nodes) {
+    for (const n of nodes) {
+      if (n.nodeType === Node.ELEMENT_NODE || n.nodeType === Node.TEXT_NODE) {
+        if (n.id === UI_HOST_ID) continue;
+        pendingRoots.add(n);
+      }
+    }
+    if (pendingRoots.size === 0) return;
+
+    if (observerTimer) clearTimeout(observerTimer);
+    observerTimer = setTimeout(() => {
+      observerTimer = null;
+      const compiled = compileActiveRules(currentConfig);
+      if (compiled.length === 0) {
+        pendingRoots.clear();
+        return;
+      }
+      let added = 0;
+      for (const node of pendingRoots) {
+        if (node.isConnected) {
+          added += applyHighlightsToRoot(node, compiled);
+        }
+      }
+      pendingRoots.clear();
+      if (added > 0) {
+        totalHighlightCount += added;
+        updateFloatingBadge();
+      }
+    }, 300);
+  }
+
+  const observer = new MutationObserver((mutations) => {
+    if (isApplying) return;
+    const addedNodes = [];
+    for (const m of mutations) {
+      if (m.type === 'childList' && m.addedNodes.length > 0) {
+        for (const node of m.addedNodes) {
+          addedNodes.push(node);
+        }
+      }
+    }
+    if (addedNodes.length > 0) {
+      scheduleIncrementalHighlight(addedNodes);
+    }
+  });
+
+  // ===== UI (Shadow DOM) =====
+
+  let uiHost = null;
+  let shadowRoot = null;
+  let floatingBtn = null;
+  let badgeEl = null;
+  let modalOverlay = null;
+  let draftConfig = null;
+
+  function ensureUIHost() {
+    if (!isTopWindow) return null;
+    if (uiHost && uiHost.isConnected) return shadowRoot;
+
+    uiHost = document.createElement('div');
+    uiHost.id = UI_HOST_ID;
+    shadowRoot = uiHost.attachShadow({ mode: 'open' });
+
+    const style = document.createElement('style');
+    style.textContent = `
+      :host {
+        all: initial;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        color: #1f2937;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      .fab {
+        position: fixed;
+        right: 18px;
+        bottom: 18px;
+        z-index: 2147483646;
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        padding: 9px 14px;
+        border: 1px solid rgba(17, 24, 39, 0.15);
+        border-radius: 999px;
+        background: #111827;
+        color: #ffffff;
+        font-size: 13px;
+        font-weight: 600;
+        cursor: pointer;
+        box-shadow: 0 4px 14px rgba(0, 0, 0, 0.25);
+        transition: transform 0.15s ease, background-color 0.15s ease, opacity 0.15s ease;
+        user-select: none;
+      }
+
+      .fab:hover {
+        background: #1f2937;
+        transform: translateY(-1px);
+      }
+
+      .fab.hidden {
+        display: none;
+      }
+
+      .fab-badge {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        min-width: 20px;
+        height: 20px;
+        padding: 0 6px;
+        border-radius: 999px;
+        background: #ffff00;
+        color: #ff0000;
+        font-size: 11px;
+        font-weight: 700;
+      }
+
+      .overlay {
+        position: fixed;
+        inset: 0;
+        z-index: 2147483647;
+        background: rgba(15, 23, 42, 0.55);
+        display: none;
+        align-items: center;
+        justify-content: center;
+        padding: 16px;
+      }
+
+      .overlay.open {
+        display: flex;
+      }
+
+      .modal {
+        width: min(880px, 100%);
+        max-height: 88vh;
+        background: #ffffff;
+        border-radius: 12px;
+        box-shadow: 0 20px 50px rgba(0, 0, 0, 0.3);
+        display: flex;
+        flex-direction: column;
+        overflow: hidden;
+      }
+
+      .modal-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 14px 20px;
+        border-bottom: 1px solid #e5e7eb;
+        background: #f9fafb;
+      }
+
+      .modal-title {
+        margin: 0;
+        font-size: 16px;
+        font-weight: 700;
+        color: #111827;
+      }
+
+      .close-btn {
+        border: none;
+        background: transparent;
+        font-size: 20px;
+        line-height: 1;
+        color: #6b7280;
+        cursor: pointer;
+        padding: 4px 8px;
+        border-radius: 6px;
+      }
+
+      .close-btn:hover {
+        background: #e5e7eb;
+        color: #111827;
+      }
+
+      .modal-body {
+        padding: 16px 20px;
+        overflow-y: auto;
+        display: flex;
+        flex-direction: column;
+        gap: 16px;
+      }
+
+      .global-bar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        flex-wrap: wrap;
+        gap: 12px;
+        padding: 10px 14px;
+        background: #f3f4f6;
+        border-radius: 8px;
+        font-size: 13px;
+      }
+
+      .toggle-label {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        cursor: pointer;
+        font-weight: 500;
+      }
+
+      .hint {
+        color: #6b7280;
+        font-size: 12px;
+      }
+
+      .rules-list {
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+      }
+
+      .rule-card {
+        border: 1px solid #e5e7eb;
+        border-radius: 10px;
+        padding: 12px;
+        background: #ffffff;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+      }
+
+      .rule-card.disabled {
+        opacity: 0.65;
+        background: #fafafa;
+      }
+
+      .rule-row {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: flex-start;
+        gap: 10px;
+      }
+
+      .field {
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+      }
+
+      .field.grow {
+        flex: 1 1 220px;
+      }
+
+      .field.flags {
+        width: 84px;
+      }
+
+      .field.host {
+        flex: 1 1 160px;
+      }
+
+      .field label {
+        font-size: 11px;
+        font-weight: 600;
+        color: #4b5563;
+      }
+
+      input[type="text"],
+      textarea {
+        width: 100%;
+        padding: 7px 9px;
+        border: 1px solid #d1d5db;
+        border-radius: 6px;
+        font-size: 13px;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        color: #111827;
+        background: #ffffff;
+      }
+
+      input[type="text"]:focus,
+      textarea:focus {
+        outline: none;
+        border-color: #2563eb;
+        box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.15);
+      }
+
+      input.invalid {
+        border-color: #dc2626;
+        background: #fef2f2;
+      }
+
+      .error-msg {
+        color: #dc2626;
+        font-size: 11px;
+        min-height: 14px;
+      }
+
+      .colors-row {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 12px;
+        padding-top: 2px;
+      }
+
+      .color-group {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        font-size: 12px;
+        color: #374151;
+      }
+
+      input[type="color"] {
+        width: 30px;
+        height: 26px;
+        padding: 0;
+        border: 1px solid #d1d5db;
+        border-radius: 4px;
+        background: transparent;
+        cursor: pointer;
+      }
+
+      .hex-code {
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        font-size: 11px;
+        color: #6b7280;
+        width: 58px;
+      }
+
+      .preview-chip {
+        padding: 2px 8px;
+        border-radius: 4px;
+        font-size: 12px;
+        font-weight: 600;
+        border: 1px solid rgba(0, 0, 0, 0.12);
+      }
+
+      .preset-select {
+        padding: 4px 6px;
+        border: 1px solid #d1d5db;
+        border-radius: 6px;
+        font-size: 12px;
+        background: #ffffff;
+        color: #374151;
+      }
+
+      .rule-actions {
+        margin-left: auto;
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+      }
+
+      .btn {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 6px;
+        padding: 7px 13px;
+        border-radius: 7px;
+        border: 1px solid #d1d5db;
+        background: #ffffff;
+        color: #1f2937;
+        font-size: 13px;
+        font-weight: 600;
+        cursor: pointer;
+      }
+
+      .btn:hover {
+        background: #f3f4f6;
+      }
+
+      .btn-primary {
+        background: #2563eb;
+        border-color: #2563eb;
+        color: #ffffff;
+      }
+
+      .btn-primary:hover {
+        background: #1d4ed8;
+      }
+
+      .btn-danger {
+        color: #dc2626;
+        border-color: #fecaca;
+        background: #fff5f5;
+        padding: 5px 10px;
+        font-size: 12px;
+      }
+
+      .btn-danger:hover {
+        background: #fee2e2;
+      }
+
+      details.io-box {
+        border: 1px solid #e5e7eb;
+        border-radius: 8px;
+        padding: 10px 12px;
+        background: #f9fafb;
+      }
+
+      details.io-box summary {
+        cursor: pointer;
+        font-size: 13px;
+        font-weight: 600;
+        color: #374151;
+      }
+
+      .io-content {
+        margin-top: 10px;
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+      }
+
+      .io-actions {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        align-items: center;
+      }
+
+      .status-text {
+        font-size: 12px;
+        color: #059669;
+      }
+
+      .status-text.error {
+        color: #dc2626;
+      }
+
+      .modal-footer {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 12px 20px;
+        border-top: 1px solid #e5e7eb;
+        background: #f9fafb;
+        gap: 10px;
+      }
+
+      .footer-right {
+        display: flex;
+        gap: 8px;
+      }
+    `;
+    shadowRoot.appendChild(style);
+
+    // Floating button
+    floatingBtn = document.createElement('button');
+    floatingBtn.type = 'button';
+    floatingBtn.className = 'fab';
+    floatingBtn.title = 'Open Regex Highlighter settings';
+
+    const fabLabel = document.createElement('span');
+    fabLabel.textContent = 'HL Settings';
+    badgeEl = document.createElement('span');
+    badgeEl.className = 'fab-badge';
+    badgeEl.textContent = '0';
+
+    floatingBtn.appendChild(fabLabel);
+    floatingBtn.appendChild(badgeEl);
+    floatingBtn.addEventListener('click', openSettingsModal);
+    shadowRoot.appendChild(floatingBtn);
+
+    // Settings modal
+    modalOverlay = document.createElement('div');
+    modalOverlay.className = 'overlay';
+    modalOverlay.addEventListener('click', (e) => {
+      if (e.target === modalOverlay) closeSettingsModal();
+    });
+    shadowRoot.appendChild(modalOverlay);
+
+    document.documentElement.appendChild(uiHost);
+    updateFloatingButtonVisibility();
+    updateFloatingBadge();
+
+    return shadowRoot;
+  }
+
+  function updateFloatingButtonVisibility() {
+    if (!floatingBtn) return;
+    if (currentConfig.showFloatingButton) {
+      floatingBtn.classList.remove('hidden');
+    } else {
+      floatingBtn.classList.add('hidden');
+    }
+  }
+
+  function updateFloatingBadge() {
+    if (!badgeEl) return;
+    badgeEl.textContent = String(totalHighlightCount);
+  }
+
+  function closeSettingsModal() {
+    if (modalOverlay) {
+      modalOverlay.classList.remove('open');
+      modalOverlay.textContent = '';
+    }
+    draftConfig = null;
+  }
+
+  function openSettingsModal() {
+    if (!ensureUIHost()) return;
+    draftConfig = JSON.parse(JSON.stringify(currentConfig));
+    renderModalContent();
+    modalOverlay.classList.add('open');
+  }
+
+  function renderModalContent() {
+    modalOverlay.textContent = '';
+
+    const modal = document.createElement('div');
+    modal.className = 'modal';
+
+    // Header
+    const header = document.createElement('div');
+    header.className = 'modal-header';
+    const title = document.createElement('h2');
+    title.className = 'modal-title';
+    title.textContent = 'Regex Highlighter Settings';
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'close-btn';
+    closeBtn.textContent = '×';
+    closeBtn.addEventListener('click', closeSettingsModal);
+    header.appendChild(title);
+    header.appendChild(closeBtn);
+    modal.appendChild(header);
+
+    // Body
+    const body = document.createElement('div');
+    body.className = 'modal-body';
+
+    // Global settings bar
+    const globalBar = document.createElement('div');
+    globalBar.className = 'global-bar';
+
+    const fabToggleLabel = document.createElement('label');
+    fabToggleLabel.className = 'toggle-label';
+    const fabCheckbox = document.createElement('input');
+    fabCheckbox.type = 'checkbox';
+    fabCheckbox.checked = draftConfig.showFloatingButton;
+    fabCheckbox.addEventListener('change', () => {
+      draftConfig.showFloatingButton = fabCheckbox.checked;
+    });
+    const fabToggleText = document.createElement('span');
+    fabToggleText.textContent = 'Show floating button';
+    fabToggleLabel.appendChild(fabCheckbox);
+    fabToggleLabel.appendChild(fabToggleText);
+
+    const fabHint = document.createElement('span');
+    fabHint.className = 'hint';
+    fabHint.textContent = 'You can still open settings from the Tampermonkey menu when hidden';
+
+    globalBar.appendChild(fabToggleLabel);
+    globalBar.appendChild(fabHint);
+    body.appendChild(globalBar);
+
+    // Rules list container
+    const rulesList = document.createElement('div');
+    rulesList.className = 'rules-list';
+
+    function renderRules() {
+      rulesList.textContent = '';
+
+      if (draftConfig.rules.length === 0) {
+        const empty = document.createElement('div');
+        empty.className = 'hint';
+        empty.textContent = 'No rules yet. Click "+ Add Rule" to create one.';
+        rulesList.appendChild(empty);
+        return;
+      }
+
+      draftConfig.rules.forEach((rule, index) => {
+        const card = document.createElement('div');
+        card.className = `rule-card${rule.enabled ? '' : ' disabled'}`;
+
+        // Top row: enabled toggle, regex pattern, flags, target host
+        const topRow = document.createElement('div');
+        topRow.className = 'rule-row';
+
+        const enableField = document.createElement('div');
+        enableField.className = 'field';
+        const enableLabel = document.createElement('label');
+        enableLabel.textContent = 'Enabled';
+        const enableCheckbox = document.createElement('input');
+        enableCheckbox.type = 'checkbox';
+        enableCheckbox.checked = rule.enabled;
+        enableCheckbox.style.marginTop = '8px';
+        enableCheckbox.addEventListener('change', () => {
+          rule.enabled = enableCheckbox.checked;
+          card.classList.toggle('disabled', !rule.enabled);
+        });
+        enableField.appendChild(enableLabel);
+        enableField.appendChild(enableCheckbox);
+
+        const patternField = document.createElement('div');
+        patternField.className = 'field grow';
+        const patternLabel = document.createElement('label');
+        patternLabel.textContent = 'Regex Pattern';
+        const patternInput = document.createElement('input');
+        patternInput.type = 'text';
+        patternInput.placeholder = 'e.g. TODO|FIXME|\\d{4}-\\d{2}-\\d{2}';
+        patternInput.value = rule.pattern;
+        const patternErr = document.createElement('div');
+        patternErr.className = 'error-msg';
+        patternField.appendChild(patternLabel);
+        patternField.appendChild(patternInput);
+        patternField.appendChild(patternErr);
+
+        const flagsField = document.createElement('div');
+        flagsField.className = 'field flags';
+        const flagsLabel = document.createElement('label');
+        flagsLabel.textContent = 'Flags';
+        const flagsInput = document.createElement('input');
+        flagsInput.type = 'text';
+        flagsInput.placeholder = 'gi';
+        flagsInput.value = rule.flags;
+        const flagsErr = document.createElement('div');
+        flagsErr.className = 'error-msg';
+        flagsField.appendChild(flagsLabel);
+        flagsField.appendChild(flagsInput);
+        flagsField.appendChild(flagsErr);
+
+        const hostField = document.createElement('div');
+        hostField.className = 'field host';
+        const hostLabel = document.createElement('label');
+        hostLabel.textContent = 'Target Host (Regex)';
+        const hostInput = document.createElement('input');
+        hostInput.type = 'text';
+        hostInput.placeholder = '.* (All sites)';
+        hostInput.value = rule.hostPattern;
+        const hostErr = document.createElement('div');
+        hostErr.className = 'error-msg';
+        hostField.appendChild(hostLabel);
+        hostField.appendChild(hostInput);
+        hostField.appendChild(hostErr);
+
+        function runFieldValidation() {
+          const v = validateRegex(patternInput.value, flagsInput.value);
+          patternInput.classList.toggle('invalid', !v.ok);
+          flagsInput.classList.toggle('invalid', !v.ok && v.error.toLowerCase().includes('flag'));
+          patternErr.textContent = v.ok ? '' : v.error;
+
+          const hv = validateHostPattern(hostInput.value);
+          hostInput.classList.toggle('invalid', !hv.ok);
+          hostErr.textContent = hv.ok ? '' : hv.error;
+        }
+
+        patternInput.addEventListener('input', () => {
+          rule.pattern = patternInput.value;
+          runFieldValidation();
+        });
+        flagsInput.addEventListener('input', () => {
+          rule.flags = flagsInput.value;
+          runFieldValidation();
+        });
+        hostInput.addEventListener('input', () => {
+          rule.hostPattern = hostInput.value;
+          runFieldValidation();
+        });
+        runFieldValidation();
+
+        topRow.appendChild(enableField);
+        topRow.appendChild(patternField);
+        topRow.appendChild(flagsField);
+        topRow.appendChild(hostField);
+        card.appendChild(topRow);
+
+        // Bottom row: highlight color, text color, presets, preview, delete
+        const bottomRow = document.createElement('div');
+        bottomRow.className = 'colors-row';
+
+        // Highlight (background) color
+        const bgGroup = document.createElement('label');
+        bgGroup.className = 'color-group';
+        const bgText = document.createElement('span');
+        bgText.textContent = 'Highlight:';
+        const bgPicker = document.createElement('input');
+        bgPicker.type = 'color';
+        bgPicker.value = rule.bgColor;
+        const bgHex = document.createElement('span');
+        bgHex.className = 'hex-code';
+        bgHex.textContent = rule.bgColor;
+        bgGroup.appendChild(bgText);
+        bgGroup.appendChild(bgPicker);
+        bgGroup.appendChild(bgHex);
+
+        // Text color
+        const textGroup = document.createElement('label');
+        textGroup.className = 'color-group';
+        const textLbl = document.createElement('span');
+        textLbl.textContent = 'Text:';
+        const textPicker = document.createElement('input');
+        textPicker.type = 'color';
+        textPicker.value = rule.textColor;
+        const textHex = document.createElement('span');
+        textHex.className = 'hex-code';
+        textHex.textContent = rule.textColor;
+        textGroup.appendChild(textLbl);
+        textGroup.appendChild(textPicker);
+        textGroup.appendChild(textHex);
+
+        // Preview
+        const preview = document.createElement('span');
+        preview.className = 'preview-chip';
+        preview.textContent = 'Preview Sample';
+
+        function syncPreview() {
+          preview.style.backgroundColor = rule.bgColor;
+          preview.style.color = rule.textColor;
+          bgHex.textContent = rule.bgColor;
+          textHex.textContent = rule.textColor;
+        }
+        syncPreview();
+
+        bgPicker.addEventListener('input', () => {
+          rule.bgColor = bgPicker.value;
+          syncPreview();
+        });
+        textPicker.addEventListener('input', () => {
+          rule.textColor = textPicker.value;
+          syncPreview();
+        });
+
+        // Color preset selector
+        const presetSelect = document.createElement('select');
+        presetSelect.className = 'preset-select';
+        const defaultOpt = document.createElement('option');
+        defaultOpt.value = '';
+        defaultOpt.textContent = 'Color presets...';
+        presetSelect.appendChild(defaultOpt);
+        COLOR_PRESETS.forEach((p, pIdx) => {
+          const opt = document.createElement('option');
+          opt.value = String(pIdx);
+          opt.textContent = p.label;
+          presetSelect.appendChild(opt);
+        });
+        presetSelect.addEventListener('change', () => {
+          if (presetSelect.value === '') return;
+          const p = COLOR_PRESETS[Number(presetSelect.value)];
+          if (!p) return;
+          rule.bgColor = p.bg;
+          rule.textColor = p.text;
+          bgPicker.value = p.bg;
+          textPicker.value = p.text;
+          syncPreview();
+          presetSelect.value = '';
+        });
+
+        // Delete button
+        const actions = document.createElement('div');
+        actions.className = 'rule-actions';
+        const deleteBtn = document.createElement('button');
+        deleteBtn.type = 'button';
+        deleteBtn.className = 'btn btn-danger';
+        deleteBtn.textContent = 'Delete';
+        deleteBtn.addEventListener('click', () => {
+          draftConfig.rules.splice(index, 1);
+          renderRules();
+        });
+        actions.appendChild(deleteBtn);
+
+        bottomRow.appendChild(bgGroup);
+        bottomRow.appendChild(textGroup);
+        bottomRow.appendChild(preview);
+        bottomRow.appendChild(presetSelect);
+        bottomRow.appendChild(actions);
+        card.appendChild(bottomRow);
+
+        rulesList.appendChild(card);
+      });
+    }
+
+    renderRules();
+    body.appendChild(rulesList);
+
+    // Import / Export
+    const ioBox = document.createElement('details');
+    ioBox.className = 'io-box';
+    const ioSummary = document.createElement('summary');
+    ioSummary.textContent = 'Import / Export Settings (JSON)';
+    ioBox.appendChild(ioSummary);
+
+    const ioContent = document.createElement('div');
+    ioContent.className = 'io-content';
+
+    const ioTextarea = document.createElement('textarea');
+    ioTextarea.rows = 5;
+    ioTextarea.placeholder = 'Exported JSON will appear here. To import, paste JSON and click "Import JSON".';
+
+    const ioActions = document.createElement('div');
+    ioActions.className = 'io-actions';
+
+    const exportBtn = document.createElement('button');
+    exportBtn.type = 'button';
+    exportBtn.className = 'btn';
+    exportBtn.textContent = 'Export Current';
+
+    const copyBtn = document.createElement('button');
+    copyBtn.type = 'button';
+    copyBtn.className = 'btn';
+    copyBtn.textContent = 'Copy';
+
+    const importBtn = document.createElement('button');
+    importBtn.type = 'button';
+    importBtn.className = 'btn';
+    importBtn.textContent = 'Import JSON';
+
+    const ioStatus = document.createElement('span');
+    ioStatus.className = 'status-text';
+
+    exportBtn.addEventListener('click', () => {
+      ioTextarea.value = JSON.stringify(draftConfig, null, 2);
+      ioStatus.className = 'status-text';
+      ioStatus.textContent = 'Exported current settings to JSON';
+    });
+
+    copyBtn.addEventListener('click', async () => {
+      const text = ioTextarea.value || JSON.stringify(draftConfig, null, 2);
+      ioTextarea.value = text;
+      try {
+        await navigator.clipboard.writeText(text);
+        ioStatus.className = 'status-text';
+        ioStatus.textContent = 'Copied to clipboard';
+      } catch {
+        ioTextarea.select();
+        ioStatus.className = 'status-text';
+        ioStatus.textContent = 'Text selected (press Ctrl+C / Cmd+C to copy)';
+      }
+    });
+
+    importBtn.addEventListener('click', () => {
+      try {
+        const parsed = JSON.parse(ioTextarea.value);
+        draftConfig = normalizeConfig(parsed);
+        fabCheckbox.checked = draftConfig.showFloatingButton;
+        renderRules();
+        ioStatus.className = 'status-text';
+        ioStatus.textContent = 'JSON loaded. Click "Save & Apply" to apply changes';
+      } catch (e) {
+        ioStatus.className = 'status-text error';
+        ioStatus.textContent = `Failed to parse JSON: ${e.message}`;
+      }
+    });
+
+    ioActions.appendChild(exportBtn);
+    ioActions.appendChild(copyBtn);
+    ioActions.appendChild(importBtn);
+    ioActions.appendChild(ioStatus);
+
+    ioContent.appendChild(ioTextarea);
+    ioContent.appendChild(ioActions);
+    ioBox.appendChild(ioContent);
+    body.appendChild(ioBox);
+
+    modal.appendChild(body);
+
+    // Footer
+    const footer = document.createElement('div');
+    footer.className = 'modal-footer';
+
+    const addBtn = document.createElement('button');
+    addBtn.type = 'button';
+    addBtn.className = 'btn';
+    addBtn.textContent = '+ Add Rule';
+    addBtn.addEventListener('click', () => {
+      draftConfig.rules.push(createDefaultRule(''));
+      renderRules();
+    });
+
+    const footerRight = document.createElement('div');
+    footerRight.className = 'footer-right';
+
+    const saveErr = document.createElement('span');
+    saveErr.className = 'status-text error';
+    saveErr.style.alignSelf = 'center';
+
+    const cancelBtn = document.createElement('button');
+    cancelBtn.type = 'button';
+    cancelBtn.className = 'btn';
+    cancelBtn.textContent = 'Cancel';
+    cancelBtn.addEventListener('click', closeSettingsModal);
+
+    const saveBtn = document.createElement('button');
+    saveBtn.type = 'button';
+    saveBtn.className = 'btn btn-primary';
+    saveBtn.textContent = 'Save & Apply';
+    saveBtn.addEventListener('click', () => {
+      for (let i = 0; i < draftConfig.rules.length; i++) {
+        const r = draftConfig.rules[i];
+        const rv = validateRegex(r.pattern, r.flags);
+        if (!rv.ok) {
+          saveErr.textContent = `Rule ${i + 1}: ${rv.error}`;
+          return;
+        }
+        const hv = validateHostPattern(r.hostPattern);
+        if (!hv.ok) {
+          saveErr.textContent = `Rule ${i + 1} (Host): ${hv.error}`;
+          return;
+        }
+      }
+
+      currentConfig = saveConfig(draftConfig);
+      updateFloatingButtonVisibility();
+      reapplyAllHighlights();
+      closeSettingsModal();
+    });
+
+    footerRight.appendChild(saveErr);
+    footerRight.appendChild(cancelBtn);
+    footerRight.appendChild(saveBtn);
+
+    footer.appendChild(addBtn);
+    footer.appendChild(footerRight);
+    modal.appendChild(footer);
+
+    modalOverlay.appendChild(modal);
+  }
+
+  // ===== Initialization, Menu Registration & Cross-Tab Sync =====
+
+  function init() {
+    if (isTopWindow) {
+      ensureUIHost();
+
+      if (typeof GM_registerMenuCommand === 'function') {
+        GM_registerMenuCommand('Open Highlight Settings', openSettingsModal);
+        GM_registerMenuCommand('Toggle Floating Button Visibility', () => {
+          currentConfig = saveConfig({
+            ...currentConfig,
+            showFloatingButton: !currentConfig.showFloatingButton,
+          });
+          updateFloatingButtonVisibility();
+        });
+      }
+    }
+
+    if (typeof GM_addValueChangeListener === 'function') {
+      GM_addValueChangeListener(STORAGE_KEY, (_name, _oldVal, newVal, remote) => {
+        if (!remote) return;
+        try {
+          const parsed = typeof newVal === 'string' ? JSON.parse(newVal) : newVal;
+          currentConfig = normalizeConfig(parsed);
+          updateFloatingButtonVisibility();
+          reapplyAllHighlights();
+        } catch {
+          // ignore
+        }
+      });
+    }
+
+    reapplyAllHighlights();
+
+    if (document.body) {
+      observer.observe(document.body, {
+        childList: true,
+        subtree: true,
+      });
+    }
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', init, { once: true });
+  } else {
+    init();
+  }
+})();
