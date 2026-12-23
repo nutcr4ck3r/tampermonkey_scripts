@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Regex Text Highlighter
 // @namespace    https://tampermonkey.net/
-// @version      1.0.0
-// @description  Highlight text matching regular expressions on web pages with customizable text and background colors.
+// @version      1.2.0
+// @description  Highlight text matching regular expressions across inline HTML tags using block-level offset mapping and CSS Custom Highlight API.
 // @author       User
 // @match        *://*/*
 // @grant        GM_getValue
@@ -18,9 +18,16 @@
   const STORAGE_KEY = 'tm_regex_highlighter_config_v1';
   const HIGHLIGHT_ATTR = 'data-tm-regex-hl';
   const UI_HOST_ID = 'tm-regex-highlighter-ui-host';
+  const HIGHLIGHT_STYLE_ID = 'tm-regex-highlighter-css';
+  const HIGHLIGHT_PREFIX = 'tm-regex-hl-';
 
   const DEFAULT_BG_COLOR = '#ffff00';   // Yellow highlight background
   const DEFAULT_TEXT_COLOR = '#ff0000'; // Red text
+
+  const SUPPORTS_CSS_HIGHLIGHT =
+    typeof CSS !== 'undefined' &&
+    'highlights' in CSS &&
+    typeof Highlight !== 'undefined';
 
   const EXCLUDED_TAGS = new Set([
     'SCRIPT',
@@ -37,6 +44,50 @@
     'OBJECT',
     'EMBED',
     'TEMPLATE',
+  ]);
+
+  const BLOCK_TAGS = new Set([
+    'ADDRESS',
+    'ARTICLE',
+    'ASIDE',
+    'BLOCKQUOTE',
+    'BODY',
+    'CAPTION',
+    'DD',
+    'DETAILS',
+    'DIALOG',
+    'DIV',
+    'DL',
+    'DT',
+    'FIELDSET',
+    'FIGCAPTION',
+    'FIGURE',
+    'FOOTER',
+    'FORM',
+    'H1',
+    'H2',
+    'H3',
+    'H4',
+    'H5',
+    'H6',
+    'HEADER',
+    'HGROUP',
+    'LI',
+    'MAIN',
+    'NAV',
+    'OL',
+    'P',
+    'PRE',
+    'SECTION',
+    'SUMMARY',
+    'TABLE',
+    'TBODY',
+    'TD',
+    'TFOOT',
+    'TH',
+    'THEAD',
+    'TR',
+    'UL',
   ]);
 
   const COLOR_PRESETS = [
@@ -64,6 +115,7 @@
   function getDefaultConfig() {
     return {
       showFloatingButton: true,
+      floatingButtonCollapsed: false,
       rules: [createDefaultRule('TODO|FIXME')],
     };
   }
@@ -98,6 +150,11 @@
         ? raw.showFloatingButton
         : true;
 
+    const floatingButtonCollapsed =
+      typeof raw.floatingButtonCollapsed === 'boolean'
+        ? raw.floatingButtonCollapsed
+        : false;
+
     const rules = Array.isArray(raw.rules)
       ? raw.rules
           .filter((r) => r && typeof r === 'object')
@@ -115,7 +172,7 @@
           }))
       : fallback.rules;
 
-    return { showFloatingButton, rules };
+    return { showFloatingButton, floatingButtonCollapsed, rules };
   }
 
   function loadConfig() {
@@ -165,11 +222,18 @@
     }
   }
 
-  // ===== Highlighting =====
+  // ===== Block-Level Offset Mapping & Highlighting =====
 
   let currentConfig = loadConfig();
+  let activeCompiledRules = [];
   let isApplying = false;
   let totalHighlightCount = 0;
+
+  // CSS Custom Highlight API state:
+  // blockRangesMap: Map<Element, Map<ruleIndex, Range[]>>
+  const blockRangesMap = new Map();
+  // activeHighlightObjs: Map<ruleIndex, Highlight>
+  const activeHighlightObjs = new Map();
 
   function compileActiveRules(config) {
     const hostname = window.location.hostname || '';
@@ -199,46 +263,66 @@
     return compiled;
   }
 
-  function shouldSkipNode(node) {
-    let el = node.parentElement;
+  function isExcludedElement(el) {
+    if (!el || el.nodeType !== Node.ELEMENT_NODE) return false;
+    if (el.id === UI_HOST_ID || el.id === HIGHLIGHT_STYLE_ID) return true;
+    if (EXCLUDED_TAGS.has(el.tagName)) return true;
+    if (el.isContentEditable) return true;
+    return false;
+  }
+
+  function hasExcludedAncestor(node) {
+    let el = node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement;
     while (el) {
-      if (el.id === UI_HOST_ID) return true;
-      if (el.hasAttribute(HIGHLIGHT_ATTR)) return true;
-      if (EXCLUDED_TAGS.has(el.tagName)) return true;
-      if (el.isContentEditable) return true;
+      if (isExcludedElement(el)) return true;
       el = el.parentElement;
     }
     return false;
   }
 
-  function clearHighlights() {
-    isApplying = true;
-    try {
-      const marks = document.querySelectorAll(`mark[${HIGHLIGHT_ATTR}="1"]`);
-      const parents = new Set();
-
-      for (const mark of marks) {
-        const parent = mark.parentNode;
-        if (!parent) continue;
-        parents.add(parent);
-        const textNode = document.createTextNode(mark.textContent || '');
-        parent.replaceChild(textNode, mark);
-      }
-
-      for (const parent of parents) {
-        if (parent.isConnected) {
-          parent.normalize();
-        }
-      }
-      totalHighlightCount = 0;
-    } finally {
-      isApplying = false;
+  function findBlockContainer(node) {
+    let el = node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement;
+    while (el) {
+      if (isExcludedElement(el)) return null;
+      if (BLOCK_TAGS.has(el.tagName)) return el;
+      el = el.parentElement;
     }
+    return document.body || null;
   }
 
-  function highlightTextNode(textNode, compiledRules) {
-    const text = textNode.nodeValue;
-    if (!text || !text.trim()) return 0;
+  // Collect text nodes owned directly by blockEl (crossing inline elements,
+  // stopping at nested block elements) and build a virtual concatenated string.
+  function collectBlockSegments(blockEl) {
+    const segments = [];
+    let fullText = '';
+
+    function walk(parent) {
+      for (let child = parent.firstChild; child; child = child.nextSibling) {
+        if (child.nodeType === Node.TEXT_NODE) {
+          const val = child.nodeValue;
+          if (val) {
+            const start = fullText.length;
+            fullText += val;
+            segments.push({ node: child, start, end: fullText.length });
+          }
+        } else if (child.nodeType === Node.ELEMENT_NODE) {
+          if (isExcludedElement(child)) continue;
+          if (BLOCK_TAGS.has(child.tagName)) continue;
+          if (child.tagName === 'BR') {
+            fullText += '\n';
+            continue;
+          }
+          walk(child);
+        }
+      }
+    }
+
+    walk(blockEl);
+    return { fullText, segments };
+  }
+
+  function findNonOverlappingMatches(text, compiledRules) {
+    if (!text || !text.trim() || compiledRules.length === 0) return [];
 
     const matches = [];
 
@@ -255,15 +339,15 @@
         matches.push({
           start: m.index,
           end: m.index + m[0].length,
-          priority: rIdx,
+          ruleIndex: rIdx,
           rule,
         });
       }
     }
 
-    if (matches.length === 0) return 0;
+    if (matches.length === 0) return [];
 
-    matches.sort((a, b) => a.start - b.start || a.priority - b.priority);
+    matches.sort((a, b) => a.start - b.start || a.ruleIndex - b.ruleIndex);
 
     const nonOverlapping = [];
     let cursor = 0;
@@ -274,141 +358,355 @@
       }
     }
 
-    if (nonOverlapping.length === 0) return 0;
-
-    const fragment = document.createDocumentFragment();
-    let lastPos = 0;
-
-    for (const item of nonOverlapping) {
-      if (item.start > lastPos) {
-        fragment.appendChild(document.createTextNode(text.slice(lastPos, item.start)));
-      }
-      const mark = document.createElement('mark');
-      mark.setAttribute(HIGHLIGHT_ATTR, '1');
-      mark.style.backgroundColor = item.rule.bgColor;
-      mark.style.color = item.rule.textColor;
-      mark.style.padding = '0 2px';
-      mark.style.borderRadius = '2px';
-      mark.style.fontWeight = 'inherit';
-      mark.style.fontStyle = 'inherit';
-      mark.textContent = text.slice(item.start, item.end);
-      fragment.appendChild(mark);
-      lastPos = item.end;
-    }
-
-    if (lastPos < text.length) {
-      fragment.appendChild(document.createTextNode(text.slice(lastPos)));
-    }
-
-    textNode.replaceWith(fragment);
-    return nonOverlapping.length;
+    return nonOverlapping;
   }
 
-  function applyHighlightsToRoot(root, compiledRules) {
-    if (!root || compiledRules.length === 0) return 0;
-
-    let addedCount = 0;
-    isApplying = true;
-    try {
-      const textNodes = [];
-
-      if (root.nodeType === Node.TEXT_NODE) {
-        if (!shouldSkipNode(root)) textNodes.push(root);
+  // Locate the segment covering a character offset (binary search).
+  function findSegmentAtOffset(segments, offset, isEnd) {
+    let lo = 0;
+    let hi = segments.length - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const seg = segments[mid];
+      if (isEnd) {
+        if (offset <= seg.start) {
+          hi = mid - 1;
+        } else if (offset > seg.end) {
+          lo = mid + 1;
+        } else {
+          return seg;
+        }
       } else {
-        const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
-          acceptNode(node) {
-            if (!node.nodeValue || !node.nodeValue.trim()) {
-              return NodeFilter.FILTER_SKIP;
-            }
-            return shouldSkipNode(node)
-              ? NodeFilter.FILTER_REJECT
-              : NodeFilter.FILTER_ACCEPT;
-          },
-        });
-
-        let current;
-        while ((current = walker.nextNode()) !== null) {
-          textNodes.push(current);
+        if (offset < seg.start) {
+          hi = mid - 1;
+        } else if (offset >= seg.end) {
+          lo = mid + 1;
+        } else {
+          return seg;
         }
       }
+    }
+    return null;
+  }
 
-      for (const tn of textNodes) {
-        if (tn.isConnected) {
-          addedCount += highlightTextNode(tn, compiledRules);
+  // ----- CSS Custom Highlight API Renderer -----
+
+  function syncHighlightStylesheet(compiledRules) {
+    if (!SUPPORTS_CSS_HIGHLIGHT) return;
+    let styleEl = document.getElementById(HIGHLIGHT_STYLE_ID);
+    if (!styleEl) {
+      styleEl = document.createElement('style');
+      styleEl.id = HIGHLIGHT_STYLE_ID;
+      (document.head || document.documentElement).appendChild(styleEl);
+    }
+
+    const cssLines = [];
+    for (let i = 0; i < compiledRules.length; i++) {
+      const { rule } = compiledRules[i];
+      cssLines.push(
+        `::highlight(${HIGHLIGHT_PREFIX}${i}) { background-color: ${rule.bgColor}; color: ${rule.textColor}; }`
+      );
+    }
+    styleEl.textContent = cssLines.join('\n');
+  }
+
+  function clearAllCSSHighlights() {
+    for (const [rIdx] of activeHighlightObjs) {
+      CSS.highlights.delete(`${HIGHLIGHT_PREFIX}${rIdx}`);
+    }
+    activeHighlightObjs.clear();
+    blockRangesMap.clear();
+    totalHighlightCount = 0;
+  }
+
+  function removeBlockCSSRanges(blockEl) {
+    const oldMap = blockRangesMap.get(blockEl);
+    if (!oldMap) return;
+    for (const [rIdx, ranges] of oldMap) {
+      const hl = activeHighlightObjs.get(rIdx);
+      if (hl) {
+        for (const r of ranges) {
+          hl.delete(r);
         }
+      }
+      totalHighlightCount -= ranges.length;
+    }
+    blockRangesMap.delete(blockEl);
+  }
+
+  function pruneDisconnectedBlocks() {
+    for (const blockEl of Array.from(blockRangesMap.keys())) {
+      if (!blockEl.isConnected) {
+        removeBlockCSSRanges(blockEl);
+      }
+    }
+  }
+
+  function updateBlockWithCSSHighlight(blockEl) {
+    removeBlockCSSRanges(blockEl);
+
+    if (!blockEl.isConnected || hasExcludedAncestor(blockEl)) return;
+    if (activeCompiledRules.length === 0) return;
+
+    const { fullText, segments } = collectBlockSegments(blockEl);
+    if (segments.length === 0) return;
+
+    const matches = findNonOverlappingMatches(fullText, activeCompiledRules);
+    if (matches.length === 0) return;
+
+    const newMap = new Map();
+
+    for (const match of matches) {
+      const startSeg = findSegmentAtOffset(segments, match.start, false);
+      const endSeg = findSegmentAtOffset(segments, match.end, true);
+      if (!startSeg || !endSeg) continue;
+
+      try {
+        const range = document.createRange();
+        range.setStart(startSeg.node, match.start - startSeg.start);
+        range.setEnd(endSeg.node, match.end - endSeg.start);
+
+        let hl = activeHighlightObjs.get(match.ruleIndex);
+        if (!hl) {
+          hl = new Highlight();
+          activeHighlightObjs.set(match.ruleIndex, hl);
+          CSS.highlights.set(`${HIGHLIGHT_PREFIX}${match.ruleIndex}`, hl);
+        }
+        hl.add(range);
+
+        let list = newMap.get(match.ruleIndex);
+        if (!list) {
+          list = [];
+          newMap.set(match.ruleIndex, list);
+        }
+        list.push(range);
+        totalHighlightCount++;
+      } catch {
+        // Ignore range creation errors on transient DOM nodes
+      }
+    }
+
+    if (newMap.size > 0) {
+      blockRangesMap.set(blockEl, newMap);
+    }
+  }
+
+  // ----- Fallback <mark> Renderer (for browsers without CSS.highlights) -----
+
+  function clearMarksInRoot(root) {
+    if (!root || !root.querySelectorAll) return;
+    isApplying = true;
+    try {
+      const marks = root.querySelectorAll(`mark[${HIGHLIGHT_ATTR}="1"]`);
+      const parents = new Set();
+      for (const mark of marks) {
+        // Only unwrap marks owned by this block when doing block-level cleanup
+        if (root !== document && findBlockContainer(mark) !== root) continue;
+        const parent = mark.parentNode;
+        if (!parent) continue;
+        parents.add(parent);
+        parent.replaceChild(document.createTextNode(mark.textContent || ''), mark);
+      }
+      for (const parent of parents) {
+        if (parent.isConnected) parent.normalize();
       }
     } finally {
       isApplying = false;
     }
-
-    return addedCount;
   }
 
-  function reapplyAllHighlights() {
-    clearHighlights();
-    const compiled = compileActiveRules(currentConfig);
-    if (document.body) {
-      totalHighlightCount = applyHighlightsToRoot(document.body, compiled);
+  function updateBlockWithMarks(blockEl) {
+    if (!blockEl.isConnected || hasExcludedAncestor(blockEl)) return;
+    clearMarksInRoot(blockEl);
+    if (activeCompiledRules.length === 0) return;
+
+    const { fullText, segments } = collectBlockSegments(blockEl);
+    if (segments.length === 0) return;
+
+    const matches = findNonOverlappingMatches(fullText, activeCompiledRules);
+    if (matches.length === 0) return;
+
+    // Map global match ranges back to per-text-node local slices
+    const nodeSlices = new Map();
+    let segIdx = 0;
+
+    for (const match of matches) {
+      while (segIdx < segments.length && segments[segIdx].end <= match.start) {
+        segIdx++;
+      }
+      let j = segIdx;
+      while (j < segments.length && segments[j].start < match.end) {
+        const seg = segments[j];
+        const localStart = Math.max(match.start, seg.start) - seg.start;
+        const localEnd = Math.min(match.end, seg.end) - seg.start;
+        if (localEnd > localStart) {
+          let list = nodeSlices.get(seg.node);
+          if (!list) {
+            list = [];
+            nodeSlices.set(seg.node, list);
+          }
+          list.push({ start: localStart, end: localEnd, rule: match.rule });
+        }
+        j++;
+      }
+    }
+
+    isApplying = true;
+    try {
+      for (const [textNode, slices] of nodeSlices) {
+        if (!textNode.isConnected) continue;
+        const text = textNode.nodeValue || '';
+        const fragment = document.createDocumentFragment();
+        let lastPos = 0;
+
+        for (const s of slices) {
+          if (s.start > lastPos) {
+            fragment.appendChild(document.createTextNode(text.slice(lastPos, s.start)));
+          }
+          const mark = document.createElement('mark');
+          mark.setAttribute(HIGHLIGHT_ATTR, '1');
+          mark.style.backgroundColor = s.rule.bgColor;
+          mark.style.color = s.rule.textColor;
+          mark.style.padding = '0 2px';
+          mark.style.borderRadius = '2px';
+          mark.style.fontWeight = 'inherit';
+          mark.style.fontStyle = 'inherit';
+          mark.textContent = text.slice(s.start, s.end);
+          fragment.appendChild(mark);
+          lastPos = s.end;
+        }
+
+        if (lastPos < text.length) {
+          fragment.appendChild(document.createTextNode(text.slice(lastPos)));
+        }
+
+        textNode.replaceWith(fragment);
+      }
+    } finally {
+      isApplying = false;
+    }
+  }
+
+  function countFallbackMarks() {
+    return document.querySelectorAll(`mark[${HIGHLIGHT_ATTR}="1"]`).length;
+  }
+
+  // ----- Unified Block Scanning -----
+
+  function collectBlocksUnder(root, targetSet) {
+    if (!root) return;
+    if (root.nodeType === Node.TEXT_NODE) {
+      const b = findBlockContainer(root);
+      if (b) targetSet.add(b);
+      return;
+    }
+    if (root.nodeType !== Node.ELEMENT_NODE) return;
+    if (hasExcludedAncestor(root)) return;
+
+    const container = findBlockContainer(root);
+    if (container) targetSet.add(container);
+
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT, {
+      acceptNode(el) {
+        if (isExcludedElement(el)) return NodeFilter.FILTER_REJECT;
+        return BLOCK_TAGS.has(el.tagName)
+          ? NodeFilter.FILTER_ACCEPT
+          : NodeFilter.FILTER_SKIP;
+      },
+    });
+
+    let current;
+    while ((current = walker.nextNode()) !== null) {
+      targetSet.add(current);
+    }
+  }
+
+  function processBlocks(blocks) {
+    if (SUPPORTS_CSS_HIGHLIGHT) {
+      pruneDisconnectedBlocks();
+      for (const blockEl of blocks) {
+        updateBlockWithCSSHighlight(blockEl);
+      }
+    } else {
+      for (const blockEl of blocks) {
+        updateBlockWithMarks(blockEl);
+      }
+      totalHighlightCount = countFallbackMarks();
     }
     updateFloatingBadge();
   }
 
-  // ===== Dynamic DOM Observation =====
+  function reapplyAllHighlights() {
+    activeCompiledRules = compileActiveRules(currentConfig);
 
-  const pendingRoots = new Set();
+    if (SUPPORTS_CSS_HIGHLIGHT) {
+      clearAllCSSHighlights();
+      syncHighlightStylesheet(activeCompiledRules);
+    } else {
+      clearMarksInRoot(document);
+      totalHighlightCount = 0;
+    }
+
+    if (document.body && activeCompiledRules.length > 0) {
+      const blocks = new Set();
+      collectBlocksUnder(document.body, blocks);
+      processBlocks(blocks);
+    } else {
+      updateFloatingBadge();
+    }
+  }
+
+  // ===== Dynamic DOM Observation (Debounced Block-Level Diff) =====
+
+  const dirtyBlocks = new Set();
   let observerTimer = null;
 
-  function scheduleIncrementalHighlight(nodes) {
-    for (const n of nodes) {
-      if (n.nodeType === Node.ELEMENT_NODE || n.nodeType === Node.TEXT_NODE) {
-        if (n.id === UI_HOST_ID) continue;
-        pendingRoots.add(n);
-      }
-    }
-    if (pendingRoots.size === 0) return;
-
+  function scheduleDirtyBlocks() {
+    if (dirtyBlocks.size === 0) return;
     if (observerTimer) clearTimeout(observerTimer);
     observerTimer = setTimeout(() => {
       observerTimer = null;
-      const compiled = compileActiveRules(currentConfig);
-      if (compiled.length === 0) {
-        pendingRoots.clear();
+      if (activeCompiledRules.length === 0) {
+        dirtyBlocks.clear();
         return;
       }
-      let added = 0;
-      for (const node of pendingRoots) {
-        if (node.isConnected) {
-          added += applyHighlightsToRoot(node, compiled);
-        }
-      }
-      pendingRoots.clear();
-      if (added > 0) {
-        totalHighlightCount += added;
-        updateFloatingBadge();
-      }
+      const batch = Array.from(dirtyBlocks);
+      dirtyBlocks.clear();
+      processBlocks(batch);
     }, 300);
   }
 
   const observer = new MutationObserver((mutations) => {
     if (isApplying) return;
-    const addedNodes = [];
+    if (activeCompiledRules.length === 0) return;
+
     for (const m of mutations) {
-      if (m.type === 'childList' && m.addedNodes.length > 0) {
+      if (m.type === 'characterData') {
+        if (hasExcludedAncestor(m.target)) continue;
+        const b = findBlockContainer(m.target);
+        if (b) dirtyBlocks.add(b);
+      } else if (m.type === 'childList') {
+        if (hasExcludedAncestor(m.target)) continue;
+        const targetBlock = findBlockContainer(m.target);
+        if (targetBlock) dirtyBlocks.add(targetBlock);
+
         for (const node of m.addedNodes) {
-          addedNodes.push(node);
+          if (node.nodeType === Node.ELEMENT_NODE) {
+            if (isExcludedElement(node)) continue;
+            collectBlocksUnder(node, dirtyBlocks);
+          }
         }
       }
     }
-    if (addedNodes.length > 0) {
-      scheduleIncrementalHighlight(addedNodes);
-    }
+
+    scheduleDirtyBlocks();
   });
 
   // ===== UI (Shadow DOM) =====
 
   let uiHost = null;
   let shadowRoot = null;
-  let floatingBtn = null;
+  let fabContainer = null;
   let badgeEl = null;
   let modalOverlay = null;
   let draftConfig = null;
@@ -433,34 +731,97 @@
         box-sizing: border-box;
       }
 
-      .fab {
+      .fab-container {
         position: fixed;
         right: 18px;
         bottom: 18px;
         z-index: 2147483646;
         display: inline-flex;
-        align-items: center;
-        gap: 6px;
-        padding: 9px 14px;
-        border: 1px solid rgba(17, 24, 39, 0.15);
+        align-items: stretch;
+        border: 1px solid rgba(255, 255, 255, 0.14);
         border-radius: 999px;
         background: #111827;
         color: #ffffff;
-        font-size: 13px;
-        font-weight: 600;
-        cursor: pointer;
         box-shadow: 0 4px 14px rgba(0, 0, 0, 0.25);
-        transition: transform 0.15s ease, background-color 0.15s ease, opacity 0.15s ease;
+        overflow: hidden;
+        transition: right 0.18s ease, border-radius 0.18s ease, opacity 0.18s ease, transform 0.15s ease;
         user-select: none;
       }
 
-      .fab:hover {
-        background: #1f2937;
-        transform: translateY(-1px);
+      .fab-container.hidden {
+        display: none;
       }
 
-      .fab.hidden {
+      .fab-container.collapsed {
+        right: 0;
+        border-right: none;
+        border-radius: 999px 0 0 999px;
+        opacity: 0.72;
+      }
+
+      .fab-container.collapsed:hover {
+        opacity: 1;
+      }
+
+      .fab-main,
+      .fab-collapse,
+      .fab-peek {
+        border: none;
+        background: transparent;
+        color: inherit;
+        font-family: inherit;
+        cursor: pointer;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        transition: background-color 0.15s ease, padding 0.15s ease;
+      }
+
+      .fab-main {
+        gap: 6px;
+        padding: 9px 10px 9px 14px;
+        font-size: 13px;
+        font-weight: 600;
+      }
+
+      .fab-main:hover,
+      .fab-collapse:hover,
+      .fab-peek:hover {
+        background: #1f2937;
+      }
+
+      .fab-collapse {
+        padding: 0 11px 0 9px;
+        border-left: 1px solid rgba(255, 255, 255, 0.18);
+        font-size: 15px;
+        font-weight: 700;
+        line-height: 1;
+        color: #d1d5db;
+      }
+
+      .fab-collapse:hover {
+        color: #ffffff;
+      }
+
+      .fab-peek {
         display: none;
+        padding: 7px 6px 7px 10px;
+        font-size: 11px;
+        font-weight: 700;
+        letter-spacing: 0.04em;
+      }
+
+      .fab-container.collapsed .fab-main,
+      .fab-container.collapsed .fab-collapse {
+        display: none;
+      }
+
+      .fab-container.collapsed .fab-peek {
+        display: inline-flex;
+      }
+
+      .fab-container.collapsed:hover .fab-peek {
+        padding-right: 10px;
       }
 
       .fab-badge {
@@ -802,11 +1163,15 @@
     `;
     shadowRoot.appendChild(style);
 
-    // Floating button
-    floatingBtn = document.createElement('button');
-    floatingBtn.type = 'button';
-    floatingBtn.className = 'fab';
-    floatingBtn.title = 'Open Regex Highlighter settings';
+    // Floating button container
+    fabContainer = document.createElement('div');
+    fabContainer.className = 'fab-container';
+
+    // Main settings button (expanded state)
+    const fabMainBtn = document.createElement('button');
+    fabMainBtn.type = 'button';
+    fabMainBtn.className = 'fab-main';
+    fabMainBtn.title = 'Open Regex Highlighter settings';
 
     const fabLabel = document.createElement('span');
     fabLabel.textContent = 'HL Settings';
@@ -814,10 +1179,36 @@
     badgeEl.className = 'fab-badge';
     badgeEl.textContent = '0';
 
-    floatingBtn.appendChild(fabLabel);
-    floatingBtn.appendChild(badgeEl);
-    floatingBtn.addEventListener('click', openSettingsModal);
-    shadowRoot.appendChild(floatingBtn);
+    fabMainBtn.appendChild(fabLabel);
+    fabMainBtn.appendChild(badgeEl);
+    fabMainBtn.addEventListener('click', openSettingsModal);
+
+    // Collapse button (expanded state)
+    const fabCollapseBtn = document.createElement('button');
+    fabCollapseBtn.type = 'button';
+    fabCollapseBtn.className = 'fab-collapse';
+    fabCollapseBtn.title = 'Collapse to right edge';
+    fabCollapseBtn.setAttribute('aria-label', 'Collapse to right edge');
+    fabCollapseBtn.textContent = '\u203a';
+    fabCollapseBtn.addEventListener('click', () => {
+      setFloatingButtonCollapsed(true);
+    });
+
+    // Edge peek tab (collapsed state)
+    const fabPeekBtn = document.createElement('button');
+    fabPeekBtn.type = 'button';
+    fabPeekBtn.className = 'fab-peek';
+    fabPeekBtn.title = 'Expand HL Settings button';
+    fabPeekBtn.setAttribute('aria-label', 'Expand HL Settings button');
+    fabPeekBtn.textContent = 'HL';
+    fabPeekBtn.addEventListener('click', () => {
+      setFloatingButtonCollapsed(false);
+    });
+
+    fabContainer.appendChild(fabMainBtn);
+    fabContainer.appendChild(fabCollapseBtn);
+    fabContainer.appendChild(fabPeekBtn);
+    shadowRoot.appendChild(fabContainer);
 
     // Settings modal
     modalOverlay = document.createElement('div');
@@ -828,19 +1219,24 @@
     shadowRoot.appendChild(modalOverlay);
 
     document.documentElement.appendChild(uiHost);
-    updateFloatingButtonVisibility();
+    updateFloatingButtonState();
     updateFloatingBadge();
 
     return shadowRoot;
   }
 
-  function updateFloatingButtonVisibility() {
-    if (!floatingBtn) return;
-    if (currentConfig.showFloatingButton) {
-      floatingBtn.classList.remove('hidden');
-    } else {
-      floatingBtn.classList.add('hidden');
-    }
+  function setFloatingButtonCollapsed(collapsed) {
+    currentConfig = saveConfig({
+      ...currentConfig,
+      floatingButtonCollapsed: collapsed,
+    });
+    updateFloatingButtonState();
+  }
+
+  function updateFloatingButtonState() {
+    if (!fabContainer) return;
+    fabContainer.classList.toggle('hidden', !currentConfig.showFloatingButton);
+    fabContainer.classList.toggle('collapsed', currentConfig.floatingButtonCollapsed);
   }
 
   function updateFloatingBadge() {
@@ -878,7 +1274,7 @@
     const closeBtn = document.createElement('button');
     closeBtn.type = 'button';
     closeBtn.className = 'close-btn';
-    closeBtn.textContent = '×';
+    closeBtn.textContent = '\u00d7';
     closeBtn.addEventListener('click', closeSettingsModal);
     header.appendChild(title);
     header.appendChild(closeBtn);
@@ -1259,7 +1655,7 @@
       }
 
       currentConfig = saveConfig(draftConfig);
-      updateFloatingButtonVisibility();
+      updateFloatingButtonState();
       reapplyAllHighlights();
       closeSettingsModal();
     });
@@ -1288,7 +1684,7 @@
             ...currentConfig,
             showFloatingButton: !currentConfig.showFloatingButton,
           });
-          updateFloatingButtonVisibility();
+          updateFloatingButtonState();
         });
       }
     }
@@ -1299,7 +1695,7 @@
         try {
           const parsed = typeof newVal === 'string' ? JSON.parse(newVal) : newVal;
           currentConfig = normalizeConfig(parsed);
-          updateFloatingButtonVisibility();
+          updateFloatingButtonState();
           reapplyAllHighlights();
         } catch {
           // ignore
@@ -1313,6 +1709,7 @@
       observer.observe(document.body, {
         childList: true,
         subtree: true,
+        characterData: true,
       });
     }
   }
